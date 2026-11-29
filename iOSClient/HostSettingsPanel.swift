@@ -115,6 +115,8 @@ struct HostSettingsPanel: View {
     /// Paste on ‹Mac› Right Away (paste right away, ClipboardPolicy.pastesOnReceipt): on unless turned
     /// off, read by StreamClient+Clipboard at each receipt, never sent.
     @AppStorage(StreamClient.pasteRightAwayKey) private var pasteRightAway = true
+    /// Input-only companion mode (SPEC-companion.md; CompanionPolicy.modeKey): off unless turned on.
+    @AppStorage(CompanionPolicy.modeKey) private var companionMode = CompanionPolicy.defaultOn
     /// VoiceOver is on: it keeps three-finger swipes and taps for itself, so the This iPad group says
     /// its rows do the gestures instead.
     @State private var voiceOver = HostSettingsPanel.voiceOverRunning
@@ -999,6 +1001,14 @@ struct HostSettingsPanel: View {
             }
         }
         Footnote(text: gesturesFooter)
+        Rows {
+            Toggle(isOn: $companionMode) {
+                Text(CompanionPolicy.Copy.toggleTitle).foregroundStyle(Palette.text)
+            }
+            .padding(.vertical, 6)
+            .rowFrame()
+        }
+        Footnote(text: CompanionPolicy.Copy.settingsFootnote(device: device))
         keys
     }
 

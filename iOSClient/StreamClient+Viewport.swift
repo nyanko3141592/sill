@@ -19,6 +19,7 @@ extension StreamClient {
     /// so no Mac refuses it; a panel not measured yet sends nothing. A no-op on the wire without a
     /// connection. Main thread.
     func sendViewport(_ v: Viewport) {
+        guard !isCompanionSession else { return }
         guard var v = ViewportBounds.held(v) else { return }
         if v.localCursor == nil { v.localCursor = localCursorState.wanted }
         // While the picture shows only in Picture in Picture (#291), a layout iOS makes for its snapshots
@@ -41,6 +42,7 @@ extension StreamClient {
     /// the host re-check the window. Nothing goes out when the host already has this value, or
     /// before any viewport has been sent (the first `sendViewport` then carries it). Main thread.
     func setLocalCursor(_ wanted: Bool) {
+        guard !isCompanionSession else { return }
         let state = localCursorState
         state.wanted = wanted
         state.pending?.cancel()

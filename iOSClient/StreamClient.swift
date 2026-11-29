@@ -140,6 +140,29 @@ final class StreamClient: ObservableObject {
             PictureInPictureHub.shared.update()      // Picture in Picture's offer (#291)
         }
     }
+    /// True while the current session is running in input-only companion mode (SPEC-companion.md).
+    /// Latched when each session starts (`connect(to:)`, `adopt(_:session:)`) from `companionModeOn`.
+    @Published private(set) var companionSession = false
+    /// Latest normalized (0…1) pointer position for the companion header mini-preview (from kind 26
+    /// `macPointer` or local trackpad motion). Always nil outside companion sessions.
+    @Published private(set) var companionPointer: CGPoint? = nil
+    /// Thread-safe mirror of `companionSession` read synchronously on both main and `queue`.
+    private let companionLock = NSLock()
+    private var companionFlag = false
+    var isCompanionSession: Bool {
+        companionLock.lock()
+        defer { companionLock.unlock() }
+        return companionFlag
+    }
+    static var companionModeOn: Bool {
+        UserDefaults.standard.bool(forKey: CompanionPolicy.modeKey)
+    }
+    private func setCompanionSession(_ on: Bool) {
+        companionLock.lock()
+        companionFlag = on
+        companionLock.unlock()
+        if companionSession != on { companionSession = on }
+    }
     /// The nearby (peer-to-peer) browser runs: the status line says so, or under the hint the line
     /// in Search Nearby's place.
     @Published var searchingNearby = false
@@ -1163,7 +1186,7 @@ final class StreamClient: ObservableObject {
         }
         for name in [UIApplication.didBecomeActiveNotification, UIScene.didActivateNotification] {
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                guard let self, ours(note) else { return }
+                guard let self, ours(note), !self.isCompanionSession else { return }
                 // A layer iOS stopped meanwhile is flushed now: a still window sends no frame that
                 // would show it. And an ask held back while away goes out.
                 let view = self.displayView
@@ -1213,9 +1236,9 @@ final class StreamClient: ObservableObject {
 
     /// This session, as Picture in Picture's offer reads it (PictureInPicturePolicy.qualifies). Main thread.
     var pictureInPictureSession: PictureInPicturePolicy.Session {
-        PictureInPicturePolicy.Session(switchOn: Self.pictureInPictureOn, supported: PictureInPicture.supported,
-                                       connected: connected, streaming: active != .none,
-                                       pictureCame: videoSize != .zero, covered: lockShade != nil)
+        PictureInPicturePolicy.Session(switchOn: Self.pictureInPictureOn && !isCompanionSession, supported: PictureInPicture.supported,
+                                       connected: connected && !isCompanionSession, streaming: active != .none && !isCompanionSession,
+                                       pictureCame: videoSize != .zero && !isCompanionSession, covered: lockShade != nil)
     }
 
     /// Picture in Picture's state changed (PictureInPicture): the picture frozen or not, the sound heard or
@@ -1323,6 +1346,7 @@ final class StreamClient: ObservableObject {
     /// window on the Mac. A Mac from before kind 44 skips every ask, and the picture waits for the
     /// stream's next keyframe, as it did. Main thread.
     private func considerKeyframeAsk() {
+        guard !isCompanionSession else { return }
         keyframeAskWork?.cancel(); keyframeAskWork = nil
         let now = ProcessInfo.processInfo.systemUptime
         let wait = KeyframeRecovery.answerWait(worstRttMs: lastRttMaxMs)
@@ -2003,7 +2027,10 @@ final class StreamClient: ObservableObject {
         refusedListing = nil
         resetHomeMove()       // …and what a remote session knew of its move home
         resetPointerFeed()    // …and the Mac has the pointer until this device's first input (Q6)
-        sound.sessionStarted(away: false)   // …and its sound starts afresh (a move's hand-over keeps it)
+        setCompanionSession(Self.companionModeOn)
+        if !isCompanionSession {
+            sound.sessionStarted(away: false)   // …and its sound starts afresh (a move's hand-over keeps it)
+        }
         hostName = name
         var bonjourName: String?
         if case .service(let service, _, _, _) = endpoint { bonjourName = service }
@@ -2231,16 +2258,20 @@ final class StreamClient: ObservableObject {
 
     /// This device's hello (kind 23): its version, build, protocol and name, built once. DEBUG:
     /// `-SillHelloVersion <v>` replaces the version, for a host's device floor under test.
-    private static let helloPayload: Data = {
+    /// In companion mode `audio` is nil so the host never sends kind 43 audio.
+    private static func makeHelloPayload(companion: Bool) -> Data {
         var version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         #if DEBUG
         if let v = UserDefaults.standard.string(forKey: "SillHelloVersion"), !v.isEmpty { version = v }
         #endif
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         // The codecs of the Mac's sound it plays: a Mac sends kind 43 only to a device that lists one.
+        let audio: [String]? = companion ? nil : AudioCodec.devicePlays
         return Wire.encode(Hello(appVersion: version, build: build, protocol: SillProtocol.current, device: ClientStatsReporter.deviceName,
-                                 audio: AudioCodec.devicePlays, offConsoleView: LockedMac.viewGeneration))
-    }()
+                                 audio: audio, offConsoleView: LockedMac.viewGeneration))
+    }
+    private static let helloPayload: Data = makeHelloPayload(companion: false)
+    private static let companionHelloPayload: Data = makeHelloPayload(companion: true)
 
     /// The hello, the first thing on every session connection, written straight to `c` before
     /// anything else can go out on it: a Mac with a device floor judges the device by its first
@@ -2252,11 +2283,13 @@ final class StreamClient: ObservableObject {
     /// winner before it becomes the session's (`adopt`). Never on a pairing connection, whose one
     /// message is kind 19. Older Macs skip it. Any thread.
     private func sendHello(on c: NWConnection) {
-        let message = StreamMessage(kind: .hello, timestamp: Date().timeIntervalSince1970, isKeyframe: false, payload: Self.helloPayload)
+        let companion = isCompanionSession
+        let payload = companion ? Self.companionHelloPayload : Self.helloPayload
+        let message = StreamMessage(kind: .hello, timestamp: Date().timeIntervalSince1970, isKeyframe: false, payload: payload)
         c.send(content: message.serialized(), completion: .contentProcessed { _ in })
         #if DEBUG
-        if let hello = Wire.decode(Hello.self, from: Self.helloPayload) {
-            print("hello: sent Sill \(hello.appVersion ?? "?") (\(hello.build ?? "?")), protocol \(hello.protocol ?? 0)")
+        if let hello = Wire.decode(Hello.self, from: payload) {
+            print("hello: sent Sill \(hello.appVersion ?? "?") (\(hello.build ?? "?")), protocol \(hello.protocol ?? 0)\(companion ? " (companion, audio=nil)" : "")")
         }
         #endif
     }
@@ -2387,7 +2420,7 @@ final class StreamClient: ObservableObject {
         homeMoveTrust = trust
         homeMoveRow = HomeRow(id: mac.id, tagNamed: true)
         homeInfo.moveStarted()
-        homeMoveViewport = lastViewport.map { v -> Viewport in
+        homeMoveViewport = isCompanionSession ? nil : lastViewport.map { v -> Viewport in
             var home = v
             home.fps = StreamClient.wantedFPS(remote: false)
             return home
@@ -2508,7 +2541,7 @@ final class StreamClient: ObservableObject {
         // Mac keeps a rate per connection). It is the new connection's first viewport, which the Mac
         // waits for to take the home quality and this device's full rate in one restart. Built here,
         // on the main thread (UIScreen, `lastViewport`).
-        let homeViewport: Data? = kind == .fromRemote
+        let homeViewport: Data? = (!isCompanionSession && kind == .fromRemote)
             ? homeMoveViewport.map { StreamMessage(kind: .viewport, timestamp: Date().timeIntervalSince1970, isKeyframe: false,
                                                    payload: Wire.encode($0)).serialized() }
             : nil
@@ -2790,7 +2823,7 @@ final class StreamClient: ObservableObject {
             let released = link.adopt(c)
             old.forceCancel()
             closeSoon(released?.close ?? [])
-            resumeSource = active == .none ? nil : active
+            resumeSource = isCompanionSession ? nil : (active == .none ? nil : active)
             #if DEBUG
             let waiting = (released?.waiting ?? 0) > 0 ? " (\(released!.waiting) wait for an earlier hand-over's fence)" : ""
             print("path: no fence (the old connection\(reconnected ? " is gone" : "'s path is gone")): \(released?.held ?? 0) held messages went out on the new connection\(waiting)")
@@ -2866,14 +2899,18 @@ final class StreamClient: ObservableObject {
         // home, the home viewport it already sent at `.ready` (the away one's 60 fps would take the
         // new connection's rate down, and StreamScreen's re-send on `remoteRoute` up again: two more
         // restarts); through `sendViewport` it becomes `lastViewport`, and the Mac finds it unchanged.
-        if let v = kind == .fromRemote ? (homeMoveViewport ?? lastViewport) : lastViewport { sendViewport(v) }
-        if kind == .fromRemote { homeMoveViewport = nil }
-        // The Mac sends its menus only to a connection that asked, and answers a request on the
-        // connection it came on, which the session no longer reads: the menus waiting settle, and
-        // the new connection asks for the top level (the same Mac: its menus stay meanwhile).
-        menusMoved()
-        // The Mac keeps the clipboard's subscription per connection: the new one subscribes too.
-        clipboardMoved()
+        if !isCompanionSession {
+            if let v = kind == .fromRemote ? (homeMoveViewport ?? lastViewport) : lastViewport { sendViewport(v) }
+            if kind == .fromRemote { homeMoveViewport = nil }
+            // The Mac sends its menus only to a connection that asked, and answers a request on the
+            // connection it came on, which the session no longer reads: the menus waiting settle, and
+            // the new connection asks for the top level (the same Mac: its menus stay meanwhile).
+            menusMoved()
+            // The Mac keeps the clipboard's subscription per connection: the new one subscribes too.
+            clipboardMoved()
+        } else if kind == .fromRemote {
+            homeMoveViewport = nil
+        }
         if fenced {
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.fenceTimeout) { [weak self] in
                 guard let self, let released = self.link.release(old) else { return }
@@ -3502,9 +3539,12 @@ final class StreamClient: ObservableObject {
         refusedListing = nil
         resetHomeMove()
         resetPointerFeed()   // the Mac has the pointer until this device's first input (Q6)
+        setCompanionSession(Self.companionModeOn)
         // Away from home through a VPN or the internet: away's cover, its start and bounds (rule 2). By
         // address (a LAN address through the remote door) is home, as the Mac's AwayPolicy counts it.
-        sound.sessionStarted(away: s.route != .remote(.address))
+        if !isCompanionSession {
+            sound.sessionStarted(away: s.route != .remote(.address))
+        }
         session = s
         goodbye = nil
         // Its way in is its route line's (`remoteRoute`, at its first window list), never a link word.
@@ -3574,6 +3614,7 @@ final class StreamClient: ObservableObject {
 
     /// What Disconnect does first for the tile's picture (ConnectionList.freshPicture). Main thread.
     private func freshPictureOnLeaving() -> ConnectionList.FreshPicture {
+        guard !isCompanionSession else { return .stored }
         guard connected, videoSize != .zero, let macID = session?.macID else { return .stored }
         let inFront = displayView.window?.windowScene?.activationState == .foregroundActive
         let takes = ConnectionList.takesPreview(style: connectionStyle, sceneActive: inFront, saved: savedMac(macID) != nil)
@@ -3752,7 +3793,7 @@ final class StreamClient: ObservableObject {
         // screen, where a device draws the video black. A Disconnect asked for a fresh one first; a
         // session lost or ended by the Mac gives the one kept.
         freshPictureWait = nil
-        if connected, videoSize != .zero, let macID = session?.macID {
+        if !isCompanionSession, connected, videoSize != .zero, let macID = session?.macID {
             let inFront = displayView.window?.windowScene?.activationState == .foregroundActive
             if ConnectionList.takesPreview(style: connectionStyle, sceneActive: inFront, saved: savedMac(macID) != nil) {
                 takePreview(of: macID)
@@ -3802,6 +3843,8 @@ final class StreamClient: ObservableObject {
         connected = false
         connectedDirectly = false
         route = nil
+        companionPointer = nil
+        if companionSession { companionSession = false }
         // The network gets its first seconds again before a remembered Mac is looked for nearby; the
         // callers then run the policy (updateDiscovery).
         if restartSearch {
@@ -3879,6 +3922,7 @@ final class StreamClient: ObservableObject {
     /// The person's pick (a thumbnail, Desktop, the Apps list): the host streams this source and
     /// answers with a fresh window list. It counts for the tour as something happening.
     func select(_ source: StreamSource) {
+        guard !isCompanionSession else { return }
         noteAction()
         request(source)
     }
@@ -3888,6 +3932,7 @@ final class StreamClient: ObservableObject {
     /// Only the button: this device's own Desktop requests and a gesture's go through `select`, so nothing
     /// steps by itself. VoiceOver says where a step lands once the Mac's list shows it.
     func tapDesktop() {
+        guard !isCompanionSession else { return }
         guard DesktopDisplays.tapSendsNext(desktopStreams: active == .desktop, displays: hostDesktopDisplays,
                                            current: hostDesktopDisplay) else {
             select(.desktop)
@@ -3924,6 +3969,7 @@ final class StreamClient: ObservableObject {
     /// request (the Desktop on a connection's first list, a pick made again after a move), which
     /// is not the person's doing.
     private func request(_ source: StreamSource) {
+        guard !isCompanionSession else { return }
         choicesSent += 1
         onCaretMayMove?()   // the Mac raises what it picks: its caret is in another window
         sendAfterInput(.selectSource, Wire.encode(source))
@@ -3972,6 +4018,7 @@ final class StreamClient: ObservableObject {
 
     /// The bar's long-press menu: close, minimize or full-screen a window on the Mac.
     func command(_ action: WindowCommand.Action, window id: UInt32) {
+        guard !isCompanionSession else { return }
         noteAction()
         onCaretMayMove?()
         sendAfterInput(.windowCommand, Wire.encode(WindowCommand(id: id, action: action)))
@@ -4016,6 +4063,7 @@ final class StreamClient: ObservableObject {
 
     /// Ask the host to launch an installed app; the host selects its first window itself.
     func launch(bundleID: String) {
+        guard !isCompanionSession else { return }
         noteAction()
         choicesSent += 1   // the host picks the launched app's window: a choice, like a pick
         onCaretMayMove?()
@@ -4033,6 +4081,12 @@ final class StreamClient: ObservableObject {
     /// waiting, so the cursor is always where it should be before the button goes down.
     /// Any client → host message. Extensions (viewport, client stats) use this; frames never go this way.
     func send(_ kind: StreamMessageKind, payload: Data) {
+        guard !isCompanionSession || CompanionPolicy.allowsOutgoing(kind) else {
+            #if DEBUG
+            print("companion: blocked outgoing \(kind) (kind \(kind.rawValue))")
+            #endif
+            return
+        }
         let message = StreamMessage(kind: kind, timestamp: Date().timeIntervalSince1970, isKeyframe: false, payload: payload)
         link.send(message.serialized())
     }
@@ -4138,7 +4192,8 @@ final class StreamClient: ObservableObject {
         let plan = TrackpadGestures.sending(switchOn: Self.gesturesOn, connected: connected, hostGestures: hostGestures,
                                             generation: TrackpadGesture.generation, windowStreams: windowStreams)
         guard plan.send else { return false }
-        if plan.desktopFirst { select(.desktop) }
+        // In companion mode never switch the Mac's active source (kind 6 selectSource is forbidden).
+        if plan.desktopFirst, !isCompanionSession { select(.desktop) }
         onCaretMayMove?()
         let payload = Wire.encode(TrackpadGesture(gesture: gesture.rawValue, fingers: fingers))
         queue.async { [weak self] in
@@ -4158,6 +4213,12 @@ final class StreamClient: ObservableObject {
     }
 
     private func send(_ kind: StreamMessageKind, _ payload: Data) {
+        guard !isCompanionSession || CompanionPolicy.allowsOutgoing(kind) else {
+            #if DEBUG
+            print("companion: blocked outgoing \(kind) (kind \(kind.rawValue))")
+            #endif
+            return
+        }
         let message = StreamMessage(kind: kind, timestamp: Date().timeIntervalSince1970,
                                     isKeyframe: false, payload: payload)
         link.send(message.serialized())
@@ -4168,6 +4229,12 @@ final class StreamClient: ObservableObject {
     /// just before as `onCaretMayMove` let go of it, and anything typed a moment earlier reach the Mac
     /// before it moves the caret, where the caret was. Sent straight away, it could overtake them.
     private func sendAfterInput(_ kind: StreamMessageKind, _ payload: Data) {
+        guard !isCompanionSession || CompanionPolicy.allowsOutgoing(kind) else {
+            #if DEBUG
+            print("companion: blocked outgoing \(kind) (kind \(kind.rawValue))")
+            #endif
+            return
+        }
         queue.async { [weak self] in self?.send(kind, payload) }
     }
 
@@ -4184,7 +4251,12 @@ final class StreamClient: ObservableObject {
     /// layout, `active` and the pad's fingers (PointerPresence.sprite). Runs when any of them changes,
     /// and at Q1's timer. Main thread.
     func renderPointer() {
-        presence.follow(pointerFeed.current)
+        let feed = pointerFeed.current
+        presence.follow(feed)
+        if isCompanionSession {
+            let next = feed.anchor ?? presence.own
+            if companionPointer != next { companionPointer = next }
+        }
         let now = ProcessInfo.processInfo.systemUptime
         onPointerChange?(presence.sprite(now: now))
         // Q1's flip: one re-render when the trackpad's pointer is due to go. Never while the linger
@@ -4206,7 +4278,7 @@ final class StreamClient: ObservableObject {
     func setOwnPointer(_ p: CGPoint?, from origin: PointerPresence.Origin) {
         let flipped = (p == nil) != (presence.own == nil)
         presence.setOwn(p, from: origin)
-        if flipped { setLocalCursor(p != nil) }
+        if flipped, !isCompanionSession { setLocalCursor(p != nil) }
         renderPointer()
     }
 
@@ -4430,6 +4502,9 @@ final class StreamClient: ObservableObject {
 
     /// On the network queue.
     private func handle(_ header: StreamHeader, _ data: Data) {
+        if isCompanionSession, CompanionPolicy.dropsIncoming(header.kind) {
+            return
+        }
         switch header.kind {
         case .parameterSets:
             if let ps = ParameterSets(encoded: data) {
@@ -4508,7 +4583,9 @@ final class StreamClient: ObservableObject {
                 print("lock: list \(list.locked == true ? "locked" : "unlocked")\(list.offConsole == true ? ", off console" : "")\(view ? ", the off-console view" : ""); cover \(self.lockShade.map { "\($0)" } ?? "none")")
                 #endif
                 // The clipboard: subscribe (or stop) as the Mac's word and this device's switch say.
-                self.hostClipboardChanged(list.clipboard)
+                if !self.isCompanionSession {
+                    self.hostClipboardChanged(list.clipboard)
+                }
                 if !self.sessionListed {
                     self.sessionListed = true
                     #if DEBUG
@@ -4523,7 +4600,9 @@ final class StreamClient: ObservableObject {
                     self.moveHomeIfListed()
                     // Once per connection, now that the Mac has let this device in: the Mac's menus,
                     // their top level now and again whenever it changes (a Mac from before them skips it).
-                    self.subscribeToMenus()
+                    if !self.isCompanionSession {
+                        self.subscribeToMenus()
+                    }
                     #if DEBUG
                     InputScript.sessionListed(self)   // -SillInputScript: its clock starts here
                     SettingsScript.sessionListed(self)   // -SillSettingsScript: and this one's
@@ -4537,6 +4616,11 @@ final class StreamClient: ObservableObject {
                 // Forget thumbnails for windows that are gone.
                 let live = Set(list.windows.map(\.id))
                 self.thumbnails = self.thumbnails.filter { live.contains($0.key) }
+                // Companion mode never requests sources (kind 6 selectSource is forbidden).
+                if self.isCompanionSession {
+                    self.resumeSource = nil
+                    return
+                }
                 // The first list after a move without a fence: if the Mac stopped the stream meanwhile,
                 // what this device was watching is picked again (`resumeSource`).
                 if let resume = self.resumeSource {
@@ -4815,6 +4899,7 @@ extension StreamClient {
     /// shown, and nothing before this connection's first state (an older Mac never sends one).
     /// Nothing else ever sends a change: not a connect, not a broadcast, not an `onChange`. Main thread.
     func changeSettings(_ change: HostSettingsChange) {
+        guard !isCompanionSession else { return }
         noteAction()
         // The move home carries a session whose remote connection went (`rescue`): a pick now was
         // made against the away state, and held it would reach the Mac on the home connection.
@@ -5025,6 +5110,7 @@ extension StreamClient {
     /// on a move's new connection). The Mac then sends its top level and every later one; a Mac from
     /// before the menus skips it and sends nothing, so no Menus button shows. Main thread.
     func subscribeToMenus() {
+        guard !isCompanionSession else { return }
         send(.fetchMenu, payload: Wire.encode(FetchMenu(token: nextMenuToken())))
     }
 
@@ -5056,6 +5142,7 @@ extension StreamClient {
     }
 
     private func fetchMenu(id: String, version: Int?, title: String, completion: @escaping (MacMenuState.Content) -> Void) {
+        guard !isCompanionSession else { completion(.message(MacMenuState.notConnected)); return }
         menuKey += 1
         let key = menuKey
         let token = menuToken
@@ -5085,6 +5172,7 @@ extension StreamClient {
     /// An item chosen in a menu: a kind 25 with the version its row came in and the title shown, or
     /// a refusal told at once (the app not answering on the Mac). Main thread.
     func pressMenuItem(_ row: MacMenuState.Row) {
+        guard !isCompanionSession else { return }
         switch menus.press(row, token: menuToken) {
         case .send(let request)?:
             menuToken += 1
@@ -5189,6 +5277,7 @@ extension StreamClient {
     /// A move handed the session to its new connection (`finishMove`): what waits settles, and the
     /// new connection subscribes. Main thread.
     func menusMoved() {
+        guard !isCompanionSession else { return }
         finishMenus(menus.connectionReplaced())
         scheduleMenusExpiry()
         subscribeToMenus()

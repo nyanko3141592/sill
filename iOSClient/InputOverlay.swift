@@ -20,6 +20,10 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     /// Pixel size of the streamed frame. Zero until the host's parameter sets arrive; input is
     /// ignored until then, since there is nothing on screen to aim at.
     var videoSize: CGSize = .zero
+    /// When true (companion mode), this view stays eligible as first responder for UITextInput
+    /// (Japanese IME, dictation, hardware keyboard) and draws `compositionLabel`, while declining
+    /// all touch hit-testing so Trackpad and controls underneath receive touches without competition.
+    var keyboardOnly: Bool = false
     var send: (InputEvent) -> Void = { _ in }
     /// Who decides when this view holds the keyboard, told when it joins or leaves a window and when it
     /// becomes or resigns first responder (only the proxy's current view counts).
@@ -231,6 +235,10 @@ final class InputOverlayView: UIView, UITextInput, UIGestureRecognizerDelegate {
     override var isAccessibilityElement: Bool {
         get { false }
         set {}
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        keyboardOnly ? false : super.point(inside: point, with: event)
     }
 
     /// A composition on show keeps to the top middle of the picture when this view changes size.
@@ -2116,9 +2124,12 @@ struct InputOverlay: UIViewRepresentable {
     /// view.
     var readZoom: (() -> StreamZoom)? = nil
     var writeZoom: ((StreamZoom) -> Void)? = nil
+    /// Companion mode: keyboard/UITextInput only, passing all touches through to views underneath.
+    var keyboardOnly: Bool = false
 
     func makeUIView(context: Context) -> InputOverlayView {
         let view = InputOverlayView(frame: .zero)
+        view.keyboardOnly = keyboardOnly
         view.keyboardProxy = proxy
         proxy.view = view
         return view
@@ -2126,6 +2137,7 @@ struct InputOverlay: UIViewRepresentable {
 
     func updateUIView(_ uiView: InputOverlayView, context: Context) {
         uiView.videoSize = videoSize
+        uiView.keyboardOnly = keyboardOnly
         uiView.send = send
         uiView.setOwnPointer = setOwnPointer
         uiView.latchedModifiers = latchedModifiers

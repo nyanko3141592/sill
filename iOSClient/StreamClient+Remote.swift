@@ -891,6 +891,7 @@ extension StreamClient {
     /// the overlay then says (StreamClient+Home's `askOverStream`); over a plain one, kind 21, for
     /// which a plain door always opens a window. `mac`: what the overlay calls the Mac.
     func requestPairingCode(mac: String? = nil) {
+        guard !isCompanionSession else { return }
         if let t = sessionPairingTarget {
             askOverStream(t, mac: mac ?? (macName.isEmpty ? hostName : macName))
             return

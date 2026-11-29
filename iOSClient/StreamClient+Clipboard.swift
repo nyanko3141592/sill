@@ -108,6 +108,7 @@ extension StreamClient {
     /// Each window list's `clipboard`: the subscription follows it, and a session that starts soon
     /// after Sill became active gets the chip's look then.
     func hostClipboardChanged(_ value: Int?) {
+        guard !isCompanionSession else { return }
         let took = ClipboardPolicy.hostTakes(hostClipboard)
         if hostClipboard != value { hostClipboard = value }
         updateClipboardSubscription()
@@ -120,6 +121,7 @@ extension StreamClient {
 
     /// Subscribes or stops as ClipboardPolicy says for the Mac's word, the switch and this connection.
     func updateClipboardSubscription() {
+        guard !isCompanionSession else { return }
         let step = ClipboardPolicy.deviceSubscription(hostClipboard: hostClipboard, switchOn: Self.clipboardOn,
                                                       subscribed: clipboardSubscribed)
         clipboardSubscribed = step.subscribed
@@ -174,6 +176,7 @@ extension StreamClient {
 
     /// A kind 32 from the Mac.
     func receiveClipboard(_ payload: Data) {
+        guard !isCompanionSession else { return }
         // While the picture shows only in Picture in Picture (#291), the person is in another app: the Mac's copy
         // would replace what they copy there. Dropped, as before Picture in Picture, when Sill was suspended
         // in the background and none came (PictureInPicturePolicy.onlyInPictureInPicture).
@@ -301,6 +304,7 @@ extension StreamClient {
     /// What the system's Paste control read on the person's tap (the chip's, or the Settings group's):
     /// sent to the Mac, with its receipt to wait for, or "too long".
     func sendClipboard(_ strings: [String]) {
+        guard !isCompanionSession else { return }
         let mac = macName.isEmpty ? "the Mac" : macName
         switch ClipboardPolicy.deviceSends(strings, connected: connected, hostClipboard: hostClipboard, switchOn: Self.clipboardOn) {
         case .send(let payload):

@@ -34,7 +34,11 @@ struct ContentView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             if client.connected {
-                StreamScreen(client: client)
+                if client.companionSession {
+                    CompanionScreen(client: client)
+                } else {
+                    StreamScreen(client: client)
+                }
             } else {
                 ConnectScreen(client: client)
             }
@@ -1260,6 +1264,8 @@ struct ConnectScreen: View {
     /// Mac's menu stored, nil while nothing is, which `ConnectionList.storedStyle` reads as the default
     /// (tiles). Written only by `toggleStyle`.
     @AppStorage(ConnectionList.styleKey) private var styleRaw: String?
+    /// Persisted input-only companion mode toggle (SPEC-companion.md; default off).
+    @AppStorage(CompanionPolicy.modeKey) private var companionMode = CompanionPolicy.defaultOn
     /// The saved Mac whose New Group… alert is up, and the name typed there.
     @State private var newGroupFor: String?
     @State private var newGroupName = ""
@@ -1623,6 +1629,25 @@ struct ConnectScreen: View {
         }
         .buttonStyle(.plain)
         .accessibilityHint("Pairs this \(device) with a Mac so you can reach it away from home.")
+
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle(isOn: $companionMode) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(CompanionPolicy.Copy.toggleTitle)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(Palette.text)
+                    Text(CompanionPolicy.Copy.connectSubtitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Palette.muted)
+                }
+            }
+            .tint(Palette.accent)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Palette.control))
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 8)
     }
 
     /// A saved Mac's row or tile: Connect (a Remote row) or Connect Remotely (its network row, to
